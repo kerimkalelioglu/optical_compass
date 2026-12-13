@@ -12,12 +12,21 @@ import vision as V
 BAND_HALF_WIDTH = 8.0     # px, search band around the clicked edge
 AUTO_BAND_HALF_WIDTH = 3.0
 
-COL_FIT = QColor(0, 200, 60)
-COL_CLICK = QColor(255, 60, 200)
-COL_SEL = QColor(255, 170, 0)
+# one colour per measurement type, readable both on the dark silhouette and the bright background
+COL_EDGE = QColor(70, 160, 255)       # blue
+COL_ANGLE = QColor(255, 150, 40)      # orange
+COL_RADIUS = QColor(205, 110, 255)    # purple
+COL_DISTANCE = QColor(60, 220, 110)   # green
+COL_POINTS = QColor(255, 90, 190)     # pink
+COL_CLICK = QColor(255, 60, 200)      # clicks of a measurement in progress
 COL_ERR = QColor(255, 40, 40)
 COL_TEXT = QColor(255, 255, 255)
 COL_TEXT_BG = QColor(0, 0, 0, 170)
+
+# drawing states
+NORMAL, SELECTED, DIM = 0, 1, 2
+DIM_ALPHA = 0.3           # opacity of the other measurements while one is selected
+HIT_TOLERANCE = 8.0       # screen px, clicking this close to a measurement selects it
 
 
 # Edge fits of the current image, shared between measurements: Auto measure creates edge, angle and
@@ -62,7 +71,15 @@ def _free_rect(r: QRectF) -> QRectF:
     return r
 
 
-def draw_label(p: QPainter, pos: QPointF, text: str, color=COL_TEXT, offset=(8, -8)):
+def _with_alpha(c: QColor, a: float) -> QColor:
+    c = QColor(c)
+    c.setAlphaF(c.alphaF() * a)
+    return c
+
+
+def draw_label(p: QPainter, pos: QPointF, text: str, color=COL_TEXT, offset=(8, -8),
+               border: QColor | None = None, opacity=1.0) -> QRectF:
+    """Text on a dark rounded box; returns the box (screen coordinates)."""
     font = QFont("Segoe UI", 9)
     font.setBold(True)
     p.setFont(font)
@@ -75,15 +92,16 @@ def draw_label(p: QPainter, pos: QPointF, text: str, color=COL_TEXT, offset=(8, 
     _placed_labels.append(r)
     if r != r0:
         # leader line from the moved label back to its point
-        p.setPen(pen(QColor(255, 255, 255, 140), 1))
+        p.setPen(pen(_with_alpha(QColor(255, 255, 255, 140), opacity), 1))
         p.drawLine(pos, QPointF(r.left(), r.center().y()))
-    p.setPen(Qt.NoPen)
-    p.setBrush(COL_TEXT_BG)
+    p.setPen(pen(border, 1.5) if border is not None else Qt.NoPen)
+    p.setBrush(_with_alpha(COL_TEXT_BG, opacity))
     p.drawRoundedRect(r, 3, 3)
-    p.setPen(color)
+    p.setPen(_with_alpha(color, opacity))
     for i, t in enumerate(lines):
         p.drawText(QPointF(r.left() + 4, r.top() + 2 + fm.ascent() + i * fm.height()), t)
     p.setBrush(Qt.NoBrush)
+    return r
 
 
 def pen(color, width=1.5, style=Qt.SolidLine):
@@ -97,8 +115,16 @@ def draw_cross(p, s: QPointF, size=4):
     p.drawLine(QPointF(s.x(), s.y() - size), QPointF(s.x(), s.y() + size))
 
 
+def _seg_distance(s: QPointF, a: QPointF, b: QPointF) -> float:
+    dx, dy = b.x() - a.x(), b.y() - a.y()
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((s.x() - a.x()) * dx + (s.y() - a.y()) * dy) / L2))
+    return math.hypot(s.x() - (a.x() + t * dx), s.y() - (a.y() + t * dy))
+
+
 class Measurement:
     kind = "Measurement"
+    color = COL_EDGE
     n_clicks = 0                    # 0 = open-ended (polyline)
 
     def __init__(self, pts, number, auto=False):
@@ -109,6 +135,9 @@ class Measurement:
         self.halfw = AUTO_BAND_HALF_WIDTH if auto else BAND_HALF_WIDTH
         self.ok = True
         self.error = ""
+        self._state = NORMAL
+        self._hit_segs: list[tuple[QPointF, QPointF]] = []    # screen geometry of the last drawing
+        self._hit_rects: list[QRectF] = []
 
     def update(self, gray, clip):
         pass
@@ -123,32 +152,80 @@ class Measurement:
         s = f"#{self.number} {self.kind}: "
         return s + (self.summary(ppm) if self.ok else f"ERROR - {self.error}")
 
-    def draw(self, p: QPainter, view, ppm, selected):
+    # ------------------------------------------------------------ drawing
+    def draw(self, p: QPainter, view, ppm, state=NORMAL):
+        self._state = state
+        self._hit_segs, self._hit_rects = [], []
+        if not self.ok:
+            self._draw_error(p, view)
+        else:
+            self._draw(p, view, ppm)
+
+    def _draw(self, p, view, ppm):
         pass
 
-    def _draw_clicks(self, p, view):
-        p.setPen(pen(COL_CLICK, 1))
-        for q in self.pts:
-            draw_cross(p, view.to_screen(q), 3)
+    def _col(self, base=None) -> QColor:
+        c = QColor(self.color if base is None else base)
+        if self._state == SELECTED:
+            c = c.lighter(125)
+        return _with_alpha(c, DIM_ALPHA if self._state == DIM else 1.0)
+
+    def _pen(self, width, style=Qt.SolidLine, base=None):
+        return pen(self._col(base), width * (1.7 if self._state == SELECTED else 1.0), style)
+
+    def _halo(self, p, width):
+        """Dark outline under a selected measurement, so it stands out on any background."""
+        if self._state == SELECTED:
+            p.setPen(pen(QColor(0, 0, 0, 150), width * 1.7 + 3))
+            return True
+        return False
+
+    def _line(self, p, a: QPointF, b: QPointF, width=2.0, style=Qt.SolidLine, hit=True):
+        if style == Qt.SolidLine and self._halo(p, width):
+            p.drawLine(a, b)
+        p.setPen(self._pen(width, style))
+        p.drawLine(a, b)
+        if hit:
+            self._hit_segs.append((a, b))
+
+    def _polyline(self, p, pts: list[QPointF], width=2.0, style=Qt.SolidLine, hit=True):
+        poly = QPolygonF(pts)
+        if style == Qt.SolidLine and self._halo(p, width):
+            p.drawPolyline(poly)
+        p.setPen(self._pen(width, style))
+        p.drawPolyline(poly)
+        if hit:
+            self._hit_segs += list(zip(pts, pts[1:]))
+
+    def _label(self, p, pos: QPointF, text, offset=(8, -8), base=None):
+        col = self._col(base)
+        r = draw_label(p, pos, text, QColor(col.red(), col.green(), col.blue()), offset,
+                       border=col if self._state == SELECTED else None,
+                       opacity=DIM_ALPHA if self._state == DIM else 1.0)
+        self._hit_rects.append(r)
+
+    def hit_distance(self, s: QPointF) -> float:
+        """Screen distance from s to this measurement as last drawn (0 on a label)."""
+        if any(r.adjusted(-2, -2, 2, 2).contains(s) for r in self._hit_rects):
+            return 0.0
+        return min((_seg_distance(s, a, b) for a, b in self._hit_segs), default=math.inf)
 
     def _draw_error(self, p, view):
-        self._draw_clicks(p, view)
-        draw_label(p, view.to_screen(self.pts[-1]), f"#{self.number} {self.error}", COL_ERR)
+        p.setPen(self._pen(1, base=COL_ERR))
+        for q in self.pts:
+            s = view.to_screen(q)
+            draw_cross(p, s, 3)
+            self._hit_segs.append((s, s))
+        self._label(p, view.to_screen(self.pts[-1]), f"#{self.number} {self.error}", base=COL_ERR)
 
-
-def _draw_line_fit(p, view, lf: V.LineFit, color, width=1.5):
-    p.setPen(pen(color, width))
-    p.drawLine(view.to_screen(lf.p0()), view.to_screen(lf.p1()))
-
-
-def _draw_extension(p, view, a, b, color):
-    p.setPen(pen(color, 1, Qt.DashLine))
-    p.drawLine(view.to_screen(a), view.to_screen(b))
+    def _draw_fit(self, p, view, lf: V.LineFit, width=2.0):
+        self._line(p, view.to_screen(lf.p0()), view.to_screen(lf.p1()), width)
 
 
 # ---------------------------------------------------------------------------
 class PolylineM(Measurement):
     kind = "Points"
+    color = COL_POINTS
     n_clicks = 0
 
     def summary(self, ppm):
@@ -178,26 +255,25 @@ class PolylineM(Measurement):
             out.append(0.0 if n == 0 else math.degrees(math.acos(np.clip(v1 @ v2 / n, -1, 1))))
         return out
 
-    def draw(self, p, view, ppm, selected):
-        col = COL_SEL if selected else COL_CLICK
-        p.setPen(pen(col, 1.5))
+    def _draw(self, p, view, ppm):
         sp = [view.to_screen(q) for q in self.pts]
-        for i in range(len(sp) - 1):
-            p.drawLine(sp[i], sp[i + 1])
+        self._polyline(p, sp, 1.5)
+        p.setPen(self._pen(1.5))
         for s in sp:
             draw_cross(p, s, 4)
         for i in range(len(sp) - 1):
             mid = (sp[i] + sp[i + 1]) / 2
             d = math.dist(self.pts[i], self.pts[i + 1]) / ppm
-            draw_label(p, mid, f"{d:.3f} mm")
+            self._label(p, mid, f"{d:.3f} mm")
         for i, a in enumerate(self.angles()):
-            draw_label(p, sp[i + 1], f"{a:.2f}°", COL_FIT, offset=(8, 22))
-        draw_label(p, sp[0], f"#{self.number}", offset=(-30, -6))
+            self._label(p, sp[i + 1], f"∠ {a:.2f}°", offset=(8, 22))
+        self._label(p, sp[0], f"#{self.number}", offset=(-30, -6))
 
 
 # ---------------------------------------------------------------------------
 class EdgeLineM(Measurement):
     kind = "Edge"
+    color = COL_EDGE
     n_clicks = 2
 
     def __init__(self, pts, number, auto=False, ends=None):
@@ -229,28 +305,26 @@ class EdgeLineM(Measurement):
                 f"Straightness (pk-pk): {self.lf.pkpk / ppm * 1000:.1f} µm\n"
                 f"Edge points: {self.lf.n}")
 
-    def draw(self, p, view, ppm, selected):
-        if not self.ok:
-            return self._draw_error(p, view)
-        col = COL_SEL if selected else COL_FIT
+    def _draw(self, p, view, ppm):
+        lf = self.lf
         if self.ends is not None:
-            lf = self.lf
             e0, e1 = (lf.c + lf.d * float((e - lf.c) @ lf.d) for e in self.ends)
-            p.setPen(pen(col, 2))
-            p.drawLine(view.to_screen(e0), view.to_screen(e1))
+            self._line(p, view.to_screen(e0), view.to_screen(e1))
         else:
-            _draw_line_fit(p, view, self.lf, col, 2)
+            self._draw_fit(p, view, lf)
         if self.auto:
             # auto edges: show the length at the middle of the edge
-            mid = view.to_screen((self.lf.p0() + self.lf.p1()) / 2)
-            draw_label(p, mid, f"#{self.number}  {self.length() / ppm:.3f}", offset=(4, -4))
+            mid = view.to_screen((lf.p0() + lf.p1()) / 2)
+            self._label(p, mid, f"#{self.number}  L {fmt_mm(self.length(), ppm)}", offset=(4, -4))
         else:
-            draw_label(p, view.to_screen(self.lf.p1()), f"#{self.number}  {self.angle():.2f}°")
+            self._label(p, view.to_screen(lf.p1()),
+                        f"#{self.number}  L {fmt_mm(self.length(), ppm)}, {self.angle():.2f}°")
 
 
 # ---------------------------------------------------------------------------
 class EdgeAngleM(Measurement):
     kind = "Angle"
+    color = COL_ANGLE
     n_clicks = 4
 
     def update(self, gray, clip):
@@ -278,38 +352,35 @@ class EdgeAngleM(Measurement):
                 f"Straightness edge 1: {self.l1.pkpk / ppm * 1000:.1f} µm\n"
                 f"Straightness edge 2: {self.l2.pkpk / ppm * 1000:.1f} µm")
 
-    def draw(self, p, view, ppm, selected):
-        if not self.ok:
-            return self._draw_error(p, view)
-        col = COL_SEL if selected else COL_FIT
-        _draw_line_fit(p, view, self.l1, col, 2)
-        _draw_line_fit(p, view, self.l2, col, 2)
+    def _draw(self, p, view, ppm):
+        self._draw_fit(p, view, self.l1)
+        self._draw_fit(p, view, self.l2)
         if self.vertex is None:
-            draw_label(p, view.to_screen(self.l1.p1()), f"#{self.number} parallel")
+            self._label(p, view.to_screen(self.l1.p1()), f"#{self.number}  ∠ parallel")
             return
         X = self.vertex
         for lf, r in ((self.l1, self.r1), (self.l2, self.r2)):
             ends = [lf.p0(), lf.p1()]
             far = max(ends, key=lambda e: (e - X) @ r)
-            _draw_extension(p, view, X, far, col)
+            self._line(p, view.to_screen(X), view.to_screen(far), 1, Qt.DashLine, hit=False)
         # arc marker
         sx = view.to_screen(X)
         rad = 40.0
         a1 = math.atan2(self.r1[1], self.r1[0])
         a2 = math.atan2(self.r2[1], self.r2[0])
         da = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
-        poly = QPolygonF([QPointF(sx.x() + rad * math.cos(a1 + da * k / 30),
-                                  sx.y() + rad * math.sin(a1 + da * k / 30)) for k in range(31)])
-        p.setPen(pen(col, 1.5))
-        p.drawPolyline(poly)
+        arc = [QPointF(sx.x() + rad * math.cos(a1 + da * k / 30),
+                       sx.y() + rad * math.sin(a1 + da * k / 30)) for k in range(31)]
+        self._polyline(p, arc, 1.5)
         am = a1 + da / 2
         lp = QPointF(sx.x() + (rad + 6) * math.cos(am), sx.y() + (rad + 6) * math.sin(am))
-        draw_label(p, lp, f"#{self.number}  {self.ang:.2f}°", offset=(0, 0))
+        self._label(p, lp, f"#{self.number}  ∠ {self.ang:.2f}°", offset=(0, 0))
 
 
 # ---------------------------------------------------------------------------
 class EdgeDistanceM(Measurement):
     kind = "Distance"
+    color = COL_DISTANCE
     n_clicks = 4
 
     def update(self, gray, clip):
@@ -338,23 +409,26 @@ class EdgeDistanceM(Measurement):
                 f"Straightness edge 1: {self.l1.pkpk / ppm * 1000:.1f} µm\n"
                 f"Straightness edge 2: {self.l2.pkpk / ppm * 1000:.1f} µm")
 
-    def draw(self, p, view, ppm, selected):
-        if not self.ok:
-            return self._draw_error(p, view)
-        col = COL_SEL if selected else COL_FIT
-        _draw_line_fit(p, view, self.l1, col, 2)
-        _draw_line_fit(p, view, self.l2, col, 2)
-        # dimension line from midpoint of edge 2 perpendicular onto edge 1
+    def _draw(self, p, view, ppm):
+        self._draw_fit(p, view, self.l1)
+        self._draw_fit(p, view, self.l2)
+        # dimension line from midpoint of edge 2 perpendicular onto edge 1, with end ticks
         foot = self.m2 - self.l1.normal * ((self.m2 - self.l1.c) @ self.l1.normal)
-        p.setPen(pen(col, 1, Qt.DashLine))
         a, b = view.to_screen(foot), view.to_screen(self.m2)
-        p.drawLine(a, b)
-        draw_label(p, (a + b) / 2, f"#{self.number}  {self.dist / ppm:.3f} mm")
+        self._line(p, a, b, 1.2)
+        d = b - a
+        L = math.hypot(d.x(), d.y())
+        if L > 0:
+            t = QPointF(-d.y() / L * 6, d.x() / L * 6)
+            for e in (a, b):
+                self._line(p, e - t, e + t, 1.2, hit=False)
+        self._label(p, (a + b) / 2, f"#{self.number}  ↔ {fmt_mm(self.dist, ppm)}")
 
 
 # ---------------------------------------------------------------------------
 class RadiusM(Measurement):
     kind = "Radius"
+    color = COL_RADIUS
     n_clicks = 3
 
     def update(self, gray, clip):
@@ -373,30 +447,23 @@ class RadiusM(Measurement):
                 f"Form deviation (pk-pk): {c.pkpk / ppm * 1000:.1f} µm\n"
                 f"Edge points: {c.n}")
 
-    def draw(self, p, view, ppm, selected):
-        if not self.ok:
-            return self._draw_error(p, view)
+    def _draw(self, p, view, ppm):
         c = self.cf
-        col = COL_SEL if selected else COL_FIT
-        # full circle faint, used arc bold
+        # full circle faint (not clickable, it would catch clicks anywhere), used arc bold
         n = 120
-        full = QPolygonF([view.to_screen((c.center[0] + c.r * math.cos(2 * math.pi * k / n),
-                                          c.center[1] + c.r * math.sin(2 * math.pi * k / n)))
-                          for k in range(n + 1)])
-        p.setPen(pen(col, 1, Qt.DotLine))
-        p.drawPolyline(full)
-        arc = QPolygonF([view.to_screen((c.center[0] + c.r * math.cos(c.start + c.span * k / 60),
-                                         c.center[1] + c.r * math.sin(c.start + c.span * k / 60)))
-                         for k in range(61)])
-        p.setPen(pen(col, 2.5))
-        p.drawPolyline(arc)
+        full = [view.to_screen((c.center[0] + c.r * math.cos(2 * math.pi * k / n),
+                                c.center[1] + c.r * math.sin(2 * math.pi * k / n))) for k in range(n + 1)]
+        self._polyline(p, full, 1, Qt.DotLine, hit=False)
+        arc = [view.to_screen((c.center[0] + c.r * math.cos(c.start + c.span * k / 60),
+                               c.center[1] + c.r * math.sin(c.start + c.span * k / 60))) for k in range(61)]
+        self._polyline(p, arc, 2.5)
         sc = view.to_screen(c.center)
-        p.setPen(pen(col, 1))
+        p.setPen(self._pen(1))
         draw_cross(p, sc, 5)
         am = c.start + c.span / 2
         tip = view.to_screen((c.center[0] + c.r * math.cos(am), c.center[1] + c.r * math.sin(am)))
-        p.drawLine(sc, tip)
-        draw_label(p, tip, f"#{self.number}  R {c.r / ppm:.3f}")
+        self._line(p, sc, tip, 1)
+        self._label(p, tip, f"#{self.number}  R {fmt_mm(c.r, ppm)}")
 
 
 TOOLS = {
@@ -405,4 +472,13 @@ TOOLS = {
     "angle": EdgeAngleM,
     "distance": EdgeDistanceM,
     "radius": RadiusM,
+}
+
+# for the panel: type name -> (plural label, colour), in display order
+KINDS = {
+    "Edge": ("Edges", COL_EDGE),
+    "Angle": ("Angles", COL_ANGLE),
+    "Radius": ("Radii", COL_RADIUS),
+    "Distance": ("Distances", COL_DISTANCE),
+    "Points": ("Points", COL_POINTS),
 }

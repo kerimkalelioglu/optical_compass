@@ -64,6 +64,11 @@ The installer is written to `release\`.
    before accepting it.
 3. **Measure**: choose a tool or press **A** for auto measure.
 
+Every measurement type has its own colour – edges blue, angles orange, radii purple, distances green,
+points pink – in the image and in the list. Labels show what they are: `L` length, `∠` angle,
+`R` radius, `↔` distance. Use the *Show* check boxes above the list to hide types you do not need,
+and click a measurement in the image or in the list to highlight it (the others fade; Esc deselects).
+
 | Key | Action |
 |---|---|
 | 1 – 5 | Points, Edge, Angle, Distance, Radius tool |

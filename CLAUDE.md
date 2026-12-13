@@ -68,6 +68,12 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   `fit_edge_arc` only extracts edge points from the bounding box of the clicked arc. Auto measure pairs
   every edge only with the nearest parallel edge on each side.
 
+- **Measurement display**: each class has a `color`; `Measurement.draw(p, view, ppm, state)` with state
+  `NORMAL` / `SELECTED` (thicker, lighter, dark halo, drawn last) / `DIM` (others while one is selected).
+  Drawing records screen geometry (`_hit_segs`, `_hit_rects`) used by `hit_distance()` for click-to-select
+  (`ImageView.clicked` = left click without drag in Pan mode). Hidden types (`settings["hidden_kinds"]`)
+  are neither drawn nor listed.
+
 ## Open issues
 
 1. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;

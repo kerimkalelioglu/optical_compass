@@ -13,9 +13,9 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QDockWidget, QHBoxLayout, QInputDialog, QLabel,
-                               QListWidget, QMainWindow, QMessageBox, QPushButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDockWidget, QHBoxLayout, QInputDialog,
+                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+                               QPushButton, QVBoxLayout, QWidget)
 
 import measure as M
 import vision as V
@@ -33,6 +33,7 @@ DEFAULTS = {
     "averaging": 4,
     "crosshair": True,
     "snap": True,
+    "hidden_kinds": [],         # measurement types not shown (Edge, Angle, Radius, Distance, Points)
     # calibration and crop are kept per camera + resolution ("cam0_1920x1080")
     "profiles": {},
 }
@@ -41,8 +42,8 @@ DEFAULT_PPM = 14.0
 
 TOOL_HELP = {
     "select": "Choose a measuring tool, or press A to measure everything automatically.   "
-              "Mouse wheel: zoom   •   Drag (or middle button): pan   •   "
-              "Middle double-click / F: fit to window",
+              "Click a measurement to select it (Esc: deselect)   •   Mouse wheel: zoom   •   "
+              "Drag (or middle button): pan   •   Middle double-click / F: fit to window",
     "points": "POINTS: click points on the profile (distances and angles between them). "
               "Snaps to the edge – hold Ctrl to place freely. Right-click, double-click or Enter to finish.",
     "edge": "EDGE: click 2 points along one straight edge, away from corners.",
@@ -152,6 +153,7 @@ class MainWindow(QMainWindow):
         self.view.mouse_moved.connect(self.on_move)
         self.view.mouse_released.connect(self.on_release)
         self.view.mouse_double.connect(self.on_double)
+        self.view.clicked.connect(self.on_view_click)
         self.setCentralWidget(self.view)
 
         self._build_panel()
@@ -174,6 +176,21 @@ class MainWindow(QMainWindow):
         self.help_label.setWordWrap(True)
         self.help_label.setStyleSheet("background:#20324a;color:#e8f0ff;padding:8px;border-radius:4px;")
         lay.addWidget(self.help_label)
+        show = QHBoxLayout()
+        show.setSpacing(10)
+        show.addWidget(QLabel("Show:"))
+        self.kind_boxes = {}
+        hidden = set(self.settings.get("hidden_kinds", []))
+        for kind, (label, col) in M.KINDS.items():
+            cb = QCheckBox(label)
+            cb.setChecked(kind not in hidden)
+            c = col.darker(135)
+            cb.setStyleSheet(f"QCheckBox {{ color: rgb({c.red()},{c.green()},{c.blue()}); font-weight: bold; }}")
+            cb.toggled.connect(self.apply_visibility)
+            show.addWidget(cb)
+            self.kind_boxes[kind] = cb
+        show.addStretch(1)
+        lay.addLayout(show)
         self.list = QListWidget()
         self.list.currentRowChanged.connect(lambda _: (self.refresh_panel(), self.view.update()))
         lay.addWidget(self.list, 1)
@@ -613,8 +630,9 @@ class MainWindow(QMainWindow):
         if self.gray is not None:
             m.update(self.gray, self.crop_rect())
         self.measurements.append(m)
-        self.list.addItem(m.title(self.ppm))
-        self.list.setCurrentRow(self.list.count() - 1)
+        self.list.addItem(self._list_item(m))
+        self.list.setRowHidden(self.list.count() - 1, not self.is_visible(m))
+        self.list.setCurrentRow(self.list.count() - 1 if self.is_visible(m) else -1)
         self.refresh_panel()
 
     def auto_measure(self):
@@ -661,8 +679,9 @@ class MainWindow(QMainWindow):
     def rebuild_list(self):
         self.list.blockSignals(True)
         self.list.clear()
-        for m in self.measurements:
-            self.list.addItem(m.title(self.ppm))
+        for i, m in enumerate(self.measurements):
+            self.list.addItem(self._list_item(m))
+            self.list.setRowHidden(i, not self.is_visible(m))
         self.list.setCurrentRow(-1)
         self.list.blockSignals(False)
         self.refresh_panel()
@@ -682,12 +701,52 @@ class MainWindow(QMainWindow):
         self.refresh_panel()
         self.view.update()
 
+    # ---------------------------------------------------------------- visibility / selection
+    def is_visible(self, m):
+        cb = self.kind_boxes.get(m.kind)
+        return cb is None or cb.isChecked()
+
+    def _list_color(self, m):
+        return QColor(200, 0, 0) if not m.ok else m.color.darker(150)
+
+    def _list_item(self, m):
+        it = QListWidgetItem(m.title(self.ppm))
+        it.setForeground(self._list_color(m))
+        return it
+
+    def apply_visibility(self):
+        self._set("hidden_kinds", [k for k, cb in self.kind_boxes.items() if not cb.isChecked()])
+        for i, m in enumerate(self.measurements):
+            self.list.setRowHidden(i, not self.is_visible(m))
+        i = self.list.currentRow()
+        if 0 <= i < len(self.measurements) and not self.is_visible(self.measurements[i]):
+            self.list.setCurrentRow(-1)
+        self.view.update()
+
+    def on_view_click(self, p):
+        """Click without dragging in Pan / Select: select the measurement under the cursor."""
+        s = self.view.to_screen(p)
+        best, best_d = -1, M.HIT_TOLERANCE
+        for i, m in enumerate(self.measurements):
+            if self.is_visible(m):
+                d = m.hit_distance(s)
+                if d <= best_d:
+                    best, best_d = i, d
+        self.list.setCurrentRow(best)
+        if best >= 0:
+            self.list.scrollToItem(self.list.item(best))
+
     def refresh_panel(self):
         for i, m in enumerate(self.measurements):
             t = m.title(self.ppm)
             it = self.list.item(i)
-            if it is not None and it.text() != t:
+            if it is None:
+                continue
+            if it.text() != t:
                 it.setText(t)
+            c = self._list_color(m)
+            if it.foreground().color() != c:
+                it.setForeground(c)
         i = self.list.currentRow()
         if 0 <= i < len(self.measurements):
             m = self.measurements[i]
@@ -705,6 +764,8 @@ class MainWindow(QMainWindow):
                 self.pending = []
                 self.crop_drag = None
                 self.view.update()
+            elif self.tool == "select" and self.list.currentRow() >= 0:
+                self.list.setCurrentRow(-1)
             else:
                 self.set_tool("select")
         elif ev.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -722,9 +783,16 @@ class MainWindow(QMainWindow):
         M.begin_labels()
         if self.act_cross.isChecked() and self.tool != "crop" and self.frame_shape:
             self.draw_crosshair(p)
+        # the selected measurement is drawn last (on top), the others faded
         sel = self.list.currentRow()
-        for i, m in enumerate(self.measurements):
-            m.draw(p, view, self.ppm, i == sel)
+        selm = self.measurements[sel] if 0 <= sel < len(self.measurements) else None
+        if selm is not None and not self.is_visible(selm):
+            selm = None
+        for m in self.measurements:
+            if m is not selm and self.is_visible(m):
+                m.draw(p, view, self.ppm, M.DIM if selm is not None else M.NORMAL)
+        if selm is not None:
+            selm.draw(p, view, self.ppm, M.SELECTED)
         # pending clicks
         if self.pending:
             p.setPen(M.pen(M.COL_CLICK, 1.5))

@@ -14,6 +14,7 @@ class ImageView(QWidget):
     mouse_moved = Signal(object)                      # full-frame point
     mouse_released = Signal(object, object)
     mouse_double = Signal(object, object, object)     # full-frame point, button, modifiers
+    clicked = Signal(object)                          # left click without dragging in pan mode
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -132,7 +133,11 @@ class ImageView(QWidget):
 
     def mouseReleaseEvent(self, ev):
         if self._pan_from is not None and ev.button() == self._pan_from[2]:
+            start = self._pan_from[0]
             self._pan_from = None
+            d = ev.position() - start
+            if ev.button() == Qt.LeftButton and abs(d.x()) + abs(d.y()) < 4:
+                self.clicked.emit(self.to_image(ev.position()))
             self.setCursor(Qt.OpenHandCursor if self.left_pans else Qt.CrossCursor)
             return
         if self.center is not None:
