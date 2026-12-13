@@ -11,6 +11,7 @@ Public repo: https://github.com/kerimkalelioglu/optical_compass (no support/warr
 ## Run / build
 
 - Development: `run_dev.bat` → creates the venv with `setup_dev.ps1` if missing, then runs `app\main.py`.
+- Tests: `run_tests.bat` (see Tests below).
 - venv and build folders live **outside the project folder** in `%LOCALAPPDATA%\OpticalCompassDev\`
   (the project sits in a synced cloud folder); `PYTHONDONTWRITEBYTECODE=1` keeps `__pycache__` out too.
   Keep it that way.
@@ -35,6 +36,7 @@ Public repo: https://github.com/kerimkalelioglu/optical_compass (no support/warr
 
 Released: 1.0.0 (first public), 1.0.1 (frame queue, camera hand-over, calibration, quick clicks),
 1.0.2 (colours / show-hide / click-to-select, per-frame performance), 1.0.3 (settings robustness).
+On `main` since 1.0.3, not released (no change to the program): automated test set, docs.
 
 ## Layout
 
@@ -46,7 +48,10 @@ Released: 1.0.0 (first public), 1.0.1 (frame queue, camera hand-over, calibratio
 | `app/vision.py` | Pure image processing (no Qt): sub-pixel edges, line/circle fits, auto profile analysis, lit-area detection, mm-paper line-lattice calibration |
 | `app/measure.py` | Measurement classes (`PolylineM`, `EdgeLineM`, `EdgeAngleM`, `EdgeDistanceM`, `RadiusM`), per-frame line-fit cache, colours, labels, hit testing |
 | `app/make_icon.py` | Generates `icon.ico` (run by the build) |
+| `tests/` | pytest test set (see Tests) |
 | `hardware/` | STEP files / drawings of the setup (still to be added) |
+| `run_dev.bat`, `run_tests.bat`, `setup_dev.ps1`, `build.ps1`, `installer.iss` | Run, test, dev environment, installer build |
+| `requirements.txt` / `requirements-dev.txt` | Program dependencies (bundled) / + pytest for development |
 
 ## Key concepts / rules
 
@@ -105,6 +110,11 @@ no camera needed. Run it before every release. pytest is in `requirements-dev.tx
 - `test_vision.py` (sub-pixel accuracy, auto measure), `test_calibration.py` (right scale or refusal,
   never a confident wrong scale), `test_settings.py` (damaged files), `test_app.py` (real window with a
   fake camera: frame dropping, hung-camera hand-over, quick clicks, click-to-select, calibration dialog).
+- Every bug fix or feature gets a test here. Reproduce a bug in a test first; the tests were checked to
+  fail when the 1.0.1 frame-queue and quick-click bugs are put back.
+- `test_app.py` patches `camera.CameraThread._open` with a fake capture (`FakeCap.hang` simulates a stuck
+  read) or replaces `MainWindow.start_camera` and shows a fixed image (`still_window.show_image`).
+  Click tests send `QMouseEvent`s to the view; a quick second click must be sent as `MouseButtonDblClick`.
 - Real hardware reference: camera 1 at 1920×1080, lit area ~968×643 px, calibrates to ~25.8 px/mm
   (field ~38 × 25 mm).
 
