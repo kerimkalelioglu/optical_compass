@@ -4,8 +4,9 @@ Digital profile projector for checking ground carbide cutters (Windows desktop a
 shadow (dark silhouette on a bright back light) is captured with a USB camera; edges are found to
 sub-pixel precision and lengths, angles, distances and radii are measured in mm.
 
-Everything in the repository – code, UI text, comments, docs – is in English.
-Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-OHL-S-2.0.
+Everything in the repository – code, UI text, comments, docs, commit messages, release notes – is in
+English. Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-OHL-S-2.0.
+Public repo: https://github.com/kerimkalelioglu/optical_compass (no support/warranty promised).
 
 ## Run / build
 
@@ -15,22 +16,37 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   Keep it that way.
 - Python 3.12 required (`py -3.12`). Pinned dependencies in `requirements.txt`.
   `opencv-python-headless` is deliberate (avoids a Qt clash with PySide6).
-- Release: `build.ps1` → PyInstaller (`--windowed`) + Inno Setup (`installer.iss`) →
+- Installer: `build.ps1` → PyInstaller (`--windowed`) + Inno Setup (`installer.iss`, expected at
+  `%LOCALAPPDATA%\Programs\Inno Setup 6`, i.e. `winget install JRSoftware.InnoSetup --scope user`) →
   `release\OpticalCompass-Setup-<version>.exe`. Version is read from `APP_VERSION` in `app/main.py`.
-  `release/` is git-ignored; installers go to GitHub Releases.
-- No test suite; verification is done by running the app with a camera.
+
+## Release process
+
+1. Bump `APP_VERSION` in `app/main.py` (semver; bug fixes and small features → patch).
+2. `build.ps1`, then smoke-test the packaged exe
+   (`%LOCALAPPDATA%\OpticalCompassDev\build\dist\OpticalCompass\OpticalCompass.exe` starts and keeps running).
+3. Commit, `git push`, then `gh release create vX.Y.Z release\OpticalCompass-Setup-X.Y.Z.exe` with short
+   English notes: what changed for the user, "installs over earlier versions, settings and calibration
+   are kept", "provided as is, without support or warranty".
+- `release/` is git-ignored; installers only go to GitHub Releases.
+- Commits use the GitHub noreply address (repo-local git config), never a personal e-mail.
+- `.git` is synced by the cloud folder: never run git on two machines at once.
+- In a fresh shell `gh` may need the PATH reloaded from the registry after its winget install.
+
+Released: 1.0.0 (first public), 1.0.1 (frame queue, camera hand-over, calibration, quick clicks),
+1.0.2 (colours / show-hide / click-to-select, per-frame performance), 1.0.3 (settings robustness).
 
 ## Layout
 
 | File | Role |
 |---|---|
-| `app/main.py` | `MainWindow`: toolbar/menus, settings, calibration, crop, tool state machine, overlay drawing, `FrameAverager` |
-| `app/camera.py` | `CameraThread` (QThread, DirectShow): capture, reconnect after unplug, camera settings dialog |
-| `app/viewer.py` | `ImageView`: aspect-preserving display, zoom around cursor, pan, screen↔image transform |
-| `app/vision.py` | Pure image processing (no Qt): sub-pixel edges, line/circle fits, auto profile analysis, lit-area detection, mm-paper FFT calibration |
-| `app/measure.py` | Measurement classes (`PolylineM`, `EdgeLineM`, `EdgeAngleM`, `EdgeDistanceM`, `RadiusM`) + label drawing |
+| `app/main.py` | `MainWindow`: toolbar/menus, settings load/validate/save, calibration dialogs + grid overlay, crop, tool state machine, measurement list with show/hide and selection, overlay drawing, `FrameAverager` |
+| `app/camera.py` | `CameraThread` (QThread, DirectShow): capture, newest-frame hand-off, reconnect after unplug, camera settings dialog |
+| `app/viewer.py` | `ImageView`: aspect-preserving display, zoom around cursor, pan, click/double-click signals, screen↔image transform |
+| `app/vision.py` | Pure image processing (no Qt): sub-pixel edges, line/circle fits, auto profile analysis, lit-area detection, mm-paper line-lattice calibration |
+| `app/measure.py` | Measurement classes (`PolylineM`, `EdgeLineM`, `EdgeAngleM`, `EdgeDistanceM`, `RadiusM`), per-frame line-fit cache, colours, labels, hit testing |
 | `app/make_icon.py` | Generates `icon.ico` (run by the build) |
-| `hardware/` | STEP files / drawings of the setup |
+| `hardware/` | STEP files / drawings of the setup (still to be added) |
 
 ## Key concepts / rules
 
@@ -47,7 +63,7 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   measurements use a narrow search band (`AUTO_BAND_HALF_WIDTH`).
 - `vision.py` must stay independent of Qt.
 
-## Design decisions (1.0.1)
+## Design decisions
 
 - **Frames are dropped, never queued**: `CameraThread` keeps only the newest frame (`take_frame()`);
   `frame_ready` carries no data and is emitted only after the previous frame was taken.
@@ -57,26 +73,42 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
 - **mm-paper calibration** (`measure_grid`): FFT only for the grid directions; the image is projected
   onto each direction, every printed line is located, and the coarsest regular lattice that explains
   ~all lines is the 1 mm pitch. Bolder lines every 5/10 mm confirm it (`GridAxis.major`); a bold line
-  every 2nd line means only 5 mm lines were found → refused. The dialog draws the lattice over the image
-  and warns if the scale differs from the current calibration by more than ~25 %.
+  every 2nd line means only 5 mm lines were found → refused; axes differing > 3 % → refused. The dialog
+  draws the lattice over the image and warns if the scale differs from the current calibration by > ~25 %.
+  Do not go back to picking the strongest FFT peak: it locks onto harmonics or the 5/10 mm period.
 - **Quick clicks**: Qt delivers a quick second press as a double-click; `ImageView` forwards it as
   `mouse_double(p, button, mods)` and `MainWindow.on_double` treats it as a normal click, except a
   double-click on the last Points point, which finishes the measurement.
-
 - **Per-frame cost**: edge line fits are cached per image in `measure.py` (`fit_line`, cleared by
   `new_frame()` from `on_frame`), so edge/angle/distance measurements on the same edge share one fit.
   `fit_edge_arc` only extracts edge points from the bounding box of the clicked arc. Auto measure pairs
   every edge only with the nearest parallel edge on each side.
-
-- **Measurement display**: each class has a `color`; `Measurement.draw(p, view, ppm, state)` with state
-  `NORMAL` / `SELECTED` (thicker, lighter, dark halo, drawn last) / `DIM` (others while one is selected).
-  Drawing records screen geometry (`_hit_segs`, `_hit_rects`) used by `hit_distance()` for click-to-select
-  (`ImageView.clicked` = left click without drag in Pan mode). Hidden types (`settings["hidden_kinds"]`)
-  are neither drawn nor listed.
-
+- **Measurement display**: one colour per type (edge blue, angle orange, radius purple, distance green,
+  points pink; `M.KINDS`); labels prefixed `L` / `∠` / `R` / `↔`, always with units.
+  `Measurement.draw(p, view, ppm, state)` with `NORMAL` / `SELECTED` (thicker, lighter, dark halo, drawn
+  last) / `DIM` (others while one is selected, `DIM_ALPHA`). Drawing records screen geometry
+  (`_hit_segs`, `_hit_rects`) for `hit_distance()`, used by click-to-select (`ImageView.clicked` = left
+  click without drag in Pan mode). Hidden types (`settings["hidden_kinds"]`) are neither drawn nor listed.
 - **Settings robustness**: `load_settings` validates every field (`_clean_settings` / `_clean_profile`),
   an unreadable file is kept as `settings.json.damaged`, and `save_settings` writes a temp file and swaps
   it in, so a crash while saving cannot corrupt it.
+
+## Verifying changes
+
+There is no test suite in the repo. Changes so far were verified with throw-away scripts:
+- **Without a camera**: `QT_QPA_PLATFORM=offscreen` (+ `QT_QPA_FONTDIR=C:/Windows/Fonts` for readable
+  screenshots), point `APPDATA` at a temp folder so the real settings are untouched, and replace
+  `camera.CameraThread._open` with a fake capture object (or `MainWindow.start_camera` with a no-op and
+  set `gray` / `frame_shape` directly). `widget.grab().save(...)` gives screenshots.
+- **Calibration**: synthetic mm paper (thin / 5 mm / 10 mm lines, rotation, blur, noise, illumination
+  gradient) over 4–80 px/mm; at ≥ 10 px/mm no wrong scale was produced.
+- **Real hardware check**: camera 1 at 1920×1080 with the lit area cropped to ~968×643 px calibrates to
+  ~25.8 px/mm (field ~38 × 25 mm); the old FFT method gave 25.73 on the same setup.
+
+## Next steps
+
+- README TODOs: screenshot, photos of the setup, bill of materials, accuracy measured against a known
+  gauge; STEP files / drawings into `hardware/`.
 
 ## Known limitations
 
