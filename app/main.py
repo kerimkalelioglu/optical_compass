@@ -23,7 +23,7 @@ from camera import CameraThread
 from viewer import ImageView
 
 APP_NAME = "Optical Compass"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OpticalCompass")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 
