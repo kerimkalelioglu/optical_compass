@@ -13,7 +13,7 @@ class ImageView(QWidget):
     mouse_pressed = Signal(object, object, object)    # full-frame point, button, modifiers
     mouse_moved = Signal(object)                      # full-frame point
     mouse_released = Signal(object, object)
-    mouse_double = Signal(object)
+    mouse_double = Signal(object, object, object)     # full-frame point, button, modifiers
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -139,11 +139,17 @@ class ImageView(QWidget):
             self.mouse_released.emit(self.to_image(ev.position()), ev.button())
 
     def mouseDoubleClickEvent(self, ev):
+        # Qt delivers the second press of a quick click pair only here, not as a press:
+        # forward it so no click gets lost
         if ev.button() == Qt.MiddleButton:
             self.fit()
             return
-        if ev.button() == Qt.LeftButton and self.center is not None:
-            self.mouse_double.emit(self.to_image(ev.position()))
+        if self.center is None:
+            return
+        if ev.button() == Qt.LeftButton and self.left_pans:
+            self.mousePressEvent(ev)
+            return
+        self.mouse_double.emit(self.to_image(ev.position()), ev.button(), ev.modifiers())
 
     def resizeEvent(self, ev):
         self.update()

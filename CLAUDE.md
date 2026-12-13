@@ -47,19 +47,25 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   measurements use a narrow search band (`AUTO_BAND_HALF_WIDTH`).
 - `vision.py` must stay independent of Qt.
 
-## Open issues (from the 2026-12-13 code review, not fixed yet)
+## Design decisions (1.0.1)
 
-1. **Unbounded frame queue**: `CameraThread.frame_ready` is a queued signal; if `on_frame` is slower than
-   the camera, frames pile up (lag + memory). Fix: keep only the latest frame, drop older ones.
-2. **Possible crash on camera change**: `stop()` gives up after 3 s; a parent-less QThread can be garbage
-   collected while running. Old thread's signals stay connected. Fix: disconnect + keep reference /
-   `deleteLater`.
-3. **mm-paper calibration can lock onto the wrong period** (`measure_grid`): a harmonic of the 10 mm bold
-   lines coincides with a 2 mm period (2× error); at low magnification the 5 mm period enters the search
-   band (5× error). The axis-difference warning does not catch this.
-4. **Fast second click is swallowed**: because of the `ImageView.mouseDoubleClickEvent` override, a quick
-   second click adds no point in tools other than Points.
-5. `fit_edge_arc` can grow its search box to the whole crop for large radii (slow on every frame).
-6. Auto parallel-edge distances are O(n²) and all are re-fitted every frame.
-7. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;
+- **Frames are dropped, never queued**: `CameraThread` keeps only the newest frame (`take_frame()`);
+  `frame_ready` carries no data and is emitted only after the previous frame was taken.
+- **Camera hand-over**: `MainWindow.stop_camera()` disconnects the old thread; if it does not stop within
+  3 s (hung DirectShow read) it is kept in `_retired_cams` until `finished`, so it is never destroyed
+  while running. A new thread retries opening the device for 5 s.
+- **mm-paper calibration** (`measure_grid`): FFT only for the grid directions; the image is projected
+  onto each direction, every printed line is located, and the coarsest regular lattice that explains
+  ~all lines is the 1 mm pitch. Bolder lines every 5/10 mm confirm it (`GridAxis.major`); a bold line
+  every 2nd line means only 5 mm lines were found → refused. The dialog draws the lattice over the image
+  and warns if the scale differs from the current calibration by more than ~25 %.
+- **Quick clicks**: Qt delivers a quick second press as a double-click; `ImageView` forwards it as
+  `mouse_double(p, button, mods)` and `MainWindow.on_double` treats it as a normal click, except a
+  double-click on the last Points point, which finishes the measurement.
+
+## Open issues
+
+1. `fit_edge_arc` can grow its search box to the whole crop for large radii (slow on every frame).
+2. Auto parallel-edge distances are O(n²) and all are re-fitted every frame.
+3. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;
    auto edge label lacks "mm"; calibration averages both axes / no lens distortion correction.

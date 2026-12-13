@@ -23,7 +23,7 @@ from camera import CameraThread
 from viewer import ImageView
 
 APP_NAME = "Optical Compass"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OpticalCompass")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 
@@ -130,12 +130,15 @@ class MainWindow(QMainWindow):
         self.frozen = False
         self.tool = "select"
         self.pending = []
+        self._last_click = None
         self.crop_drag = None
         self.measurements: list[M.Measurement] = []
         self.counter = 0
         self.cam: CameraThread | None = None
+        self._retired_cams: list[CameraThread] = []
         self.frame_times = deque(maxlen=30)
         self.auto_crop_pending = False
+        self.grid_overlay = None        # (GridResult, (x, y, w, h) of the analysed area) while confirming
 
         self.setWindowTitle(APP_NAME)
         icon_file = resource_path("icon.ico")
@@ -344,13 +347,29 @@ class MainWindow(QMainWindow):
 
     # ================================================================== camera
     def start_camera(self):
-        if self.cam:
-            self.cam.stop()
+        self.stop_camera()
         self.averager.reset()
-        self.cam = CameraThread(int(self.settings["camera"]), tuple(self.settings["resolution"]))
-        self.cam.frame_ready.connect(self.on_frame)
-        self.cam.status.connect(self.message)
-        self.cam.start()
+        cam = CameraThread(int(self.settings["camera"]), tuple(self.settings["resolution"]))
+        cam.frame_ready.connect(self.on_frame)
+        cam.status.connect(self.message)
+        self.cam = cam
+        cam.start()
+
+    def stop_camera(self):
+        cam, self.cam = self.cam, None
+        if cam is None:
+            return
+        # no more frames or messages from the old camera, even if it is still finishing a read
+        cam.frame_ready.disconnect()
+        cam.status.disconnect()
+        if not cam.stop():
+            # a blocked DirectShow read: keep the thread object alive until it really ends,
+            # destroying a running QThread would crash the program
+            self._retired_cams.append(cam)
+            cam.finished.connect(self._reap_cameras)
+
+    def _reap_cameras(self):
+        self._retired_cams = [c for c in self._retired_cams if not c.wait(100)]
 
     def change_camera(self, idx):
         self._set("camera", idx)
@@ -379,12 +398,16 @@ class MainWindow(QMainWindow):
             return (0, 0, self.frame_shape[1], self.frame_shape[0])
         return None
 
-    def on_frame(self, bgr):
-        if self.frozen:
+    def on_frame(self):
+        cam = self.cam
+        if cam is None:
+            return
+        bgr = cam.take_frame()          # always take it, so the camera keeps signalling new frames
+        if bgr is None or self.frozen:
             return
         self.frame_times.append(time.time())
         self.frame_shape = bgr.shape[:2]
-        key = f"cam{self.cam.index if self.cam else 0}_{bgr.shape[1]}x{bgr.shape[0]}"
+        key = f"cam{cam.index}_{bgr.shape[1]}x{bgr.shape[0]}"
         if key != self.profile_key:
             self.averager.reset()
             self.load_profile(key)
@@ -435,23 +458,44 @@ class MainWindow(QMainWindow):
             return
         x, y, w, h = self.crop_rect()
         ins = 8
-        res = V.measure_grid(self.gray[y + ins:y + h - ins, x + ins:x + w - ins])
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = V.measure_grid(self.gray[y + ins:y + h - ins, x + ins:x + w - ins])
+        finally:
+            QApplication.restoreOverrideCursor()
         if not res.ok:
             QMessageBox.warning(self, "Calibration",
                                 f"{res.error}.\n\nPlace millimetre paper flat over the whole lit area, "
                                 "make sure the lines are sharp (focus) and try again.")
             return
         diff = abs(res.pitch1 - res.pitch2) / res.px_per_mm * 100
+        a1, a2 = res.axes
         txt = (f"Millimetre grid found.\n\n"
-               f"Axis 1: {res.pitch1:.3f} px/mm  (direction {res.angle1 % 180:.1f}°)\n"
-               f"Axis 2: {res.pitch2:.3f} px/mm  (direction {res.angle2 % 180:.1f}°)\n"
+               f"Axis 1: {a1.pitch:.3f} px/mm  (direction {a1.angle % 180:.1f}°, {a1.n_lines} lines)\n"
+               f"Axis 2: {a2.pitch:.3f} px/mm  (direction {a2.angle % 180:.1f}°, {a2.n_lines} lines)\n"
                f"Difference between axes: {diff:.2f} %\n\n"
                f"New scale: {res.px_per_mm:.3f} px/mm  (current {self.ppm:.3f})\n")
         if diff > 1.0:
             txt += ("\nWARNING: the two axes differ by more than 1 %. The paper may be stretched "
                     "or not flat, or the camera may be tilted.\n")
-        txt += "\nApply this calibration?"
-        if QMessageBox.question(self, "Calibration", txt) == QMessageBox.Yes:
+        if not res.confirmed:
+            txt += ("\nWARNING: no bolder line every 5 or 10 mm was found, so it is not certain that "
+                    "the lines found are the 1 mm lines. Check the drawn grid carefully.\n")
+        if self.profile["calibrated"]:
+            ratio = res.px_per_mm / self.ppm
+            if not 0.8 < ratio < 1.25:
+                txt += (f"\nWARNING: this is {ratio:.2f} times the current calibration. Unless the lens, "
+                        "zoom or distance has changed, the grid was probably misread.\n")
+        txt += ("\nThe grid found is drawn over the image in cyan: every cyan line must lie on a "
+                "printed 1 mm line.\n\nApply this calibration?")
+        self.grid_overlay = (res, (x + ins, y + ins, w - 2 * ins, h - 2 * ins))
+        self.view.update()
+        try:
+            answer = QMessageBox.question(self, "Calibration", txt)
+        finally:
+            self.grid_overlay = None
+            self.view.update()
+        if answer == QMessageBox.Yes:
             self.apply_scale(res.px_per_mm,
                              f"mm paper, {datetime.date.today().isoformat()}")
 
@@ -511,6 +555,7 @@ class MainWindow(QMainWindow):
             return
         if button != Qt.LeftButton or self.tool == "select":
             return
+        self._last_click = p            # raw position, before snapping
         if self.tool in ("points", "cal2"):
             p = self.maybe_snap(p, mods)
         self.pending.append(p)
@@ -526,9 +571,17 @@ class MainWindow(QMainWindow):
             self.finish_measurement()
         self.view.update()
 
-    def on_double(self, p):
-        if self.tool == "points" and len(self.pending) >= 2:
-            self.finish_measurement()
+    def on_double(self, p, button, mods):
+        # a double-click on the last point finishes a Points measurement; any other quick
+        # second click is an ordinary click
+        if (self.tool == "points" and button == Qt.LeftButton and self.pending
+                and self._last_click is not None
+                and math.dist(p, self._last_click) * self.view.scale() <= 6):
+            if len(self.pending) >= 2:
+                self.finish_measurement()
+                self.view.update()
+            return
+        self.on_press(p, button, mods)
 
     def on_move(self, p):
         if self.crop_drag is not None:
@@ -693,8 +746,26 @@ class MainWindow(QMainWindow):
             (x0, y0), (x1, y1) = self.crop_drag
             p.setPen(M.pen(QColor(255, 220, 0), 2, Qt.DashLine))
             p.drawRect(QRectF(view.to_screen((x0, y0)), view.to_screen((x1, y1))))
+        if self.grid_overlay is not None:
+            self.draw_grid_overlay(p)
         if self.frozen:
             M.draw_label(p, QPointF(10, 40), "FROZEN", QColor(255, 200, 0), offset=(0, 0))
+
+    def draw_grid_overlay(self, p: QPainter):
+        """The lattice found by the mm paper calibration, for checking it against the printed lines."""
+        view = self.view
+        res, (ox, oy, w, h) = self.grid_overlay
+        p.save()
+        p.setClipRect(QRectF(view.to_screen((ox - 0.5, oy - 0.5)), view.to_screen((ox + w - 0.5, oy + h - 0.5))))
+        p.setPen(M.pen(QColor(0, 230, 255, 200), 1))
+        L = math.hypot(w, h)
+        for ax in res.axes:
+            nx, ny = ax.normal
+            for k in range(ax.n_lo, ax.n_hi + 1):
+                u = ax.u0 + ax.pitch * k
+                bx, by = ox + nx * u, oy + ny * u
+                p.drawLine(view.to_screen((bx - ny * L, by + nx * L)), view.to_screen((bx + ny * L, by - nx * L)))
+        p.restore()
 
     def draw_crosshair(self, p: QPainter):
         view = self.view
@@ -749,8 +820,9 @@ class MainWindow(QMainWindow):
             "• For radius, use as much of the arc as possible, but stay away from the tangent points."))
 
     def closeEvent(self, ev):
-        if self.cam:
-            self.cam.stop()
+        self.stop_camera()
+        for c in self._retired_cams:
+            c.wait(3000)
         save_settings(self.settings)
         super().closeEvent(ev)
 

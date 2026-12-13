@@ -581,45 +581,65 @@ def detect_lit_area(gray: np.ndarray, inset: int = 10):
     return int(x0), int(y0), int(x1 - x0), int(y1 - y0)
 
 
+
+
 # ---------------------------------------------------------------------------
 # Millimetre paper calibration
 # ---------------------------------------------------------------------------
+# The FFT only gives the two grid directions. The pitch is then found the way a person would:
+# the image is projected onto each grid direction, every printed line is located, and a regular
+# lattice is fitted through all of them. The coarsest lattice that explains every line found is the
+# 1 mm pitch; the bolder 5 mm / 10 mm lines confirm it (a peak of the spectrum alone can just as
+# well be a harmonic or the 5 mm / 10 mm period, which gives a scale off by 2x - 10x).
+@dataclass
+class GridAxis:
+    pitch: float            # px per mm (line spacing)
+    angle: float            # deg, direction of the axis (perpendicular to its lines)
+    normal: np.ndarray      # unit vector of the axis direction, image coordinates
+    u0: float               # position of lattice line 0 along normal (u = x*nx + y*ny)
+    n_lo: int               # lattice indices covered by the image
+    n_hi: int
+    n_lines: int            # printed lines found on the lattice
+    rms: float              # px, deviation of those lines from the regular lattice
+    major: int              # 5 / 10: every 5th / 10th line is bolder (1 mm lines confirmed);
+                            # 2: every 2nd line bolder (only the 5 mm lines were found); 0: no pattern
+
+
 @dataclass
 class GridResult:
     ok: bool
     error: str = ""
-    pitch1: float = 0.0     # px per mm along grid axis 1
-    pitch2: float = 0.0
-    angle1: float = 0.0     # deg, direction of grid axis 1 relative to image x
-    angle2: float = 0.0
-    strength: float = 0.0   # peak / background ratio
+    axes: list = field(default_factory=list)    # two GridAxis
+
+    @property
+    def pitch1(self):
+        return self.axes[0].pitch
+
+    @property
+    def pitch2(self):
+        return self.axes[1].pitch
+
+    @property
+    def angle1(self):
+        return self.axes[0].angle
+
+    @property
+    def angle2(self):
+        return self.axes[1].angle
 
     @property
     def px_per_mm(self):
         return 0.5 * (self.pitch1 + self.pitch2)
 
-
-def _refine_peak(mag, iy, ix):
-    """Parabolic sub-bin refinement on log magnitude."""
-    H, W = mag.shape
-
-    def para(m1, m0, p1):
-        den = m1 - 2 * m0 + p1
-        return 0.0 if den == 0 else 0.5 * (m1 - p1) / den
-
-    l = np.log(mag + 1e-12)
-    dx = para(l[iy, (ix - 1) % W], l[iy, ix], l[iy, (ix + 1) % W])
-    dy = para(l[(iy - 1) % H, ix], l[iy, ix], l[(iy + 1) % H, ix])
-    return iy + dy, ix + dx
+    @property
+    def confirmed(self):
+        """Both axes show bolder lines every 5 or 10 mm."""
+        return all(a.major in (5, 10) for a in self.axes)
 
 
-def measure_grid(gray: np.ndarray, min_pitch=5.0, max_pitch=60.0) -> GridResult:
-    """Find the period (px) of a square grid (mm paper) via 2-D FFT."""
-    g = gray.astype(np.float64)
+def _grid_directions(g, min_pitch, max_pitch):
+    """Directions (rad) of the two strongest, roughly perpendicular periodic structures."""
     h, w = g.shape
-    if h < 64 or w < 64:
-        return GridResult(False, "Area too small")
-    g = g - cv2.GaussianBlur(g, (0, 0), max_pitch)          # remove illumination
     win = np.outer(np.hanning(h), np.hanning(w))
     N = 2048
     F = np.fft.fftshift(np.abs(np.fft.fft2(g * win, s=(N, N))))
@@ -627,40 +647,187 @@ def measure_grid(gray: np.ndarray, min_pitch=5.0, max_pitch=60.0) -> GridResult:
     fy, fx = np.mgrid[-c:N - c, -c:N - c] / N
     fr = np.hypot(fx, fy)
     band = (fr >= 1 / max_pitch) & (fr <= 1 / min_pitch) & ((fy > 0) | ((fy == 0) & (fx > 0)))
-    M = np.where(band, F, 0.0)
     bg = np.median(F[band])
-
-    def peak_at(mask):
-        mm = np.where(mask, M, 0.0)
-        iy, ix = np.unravel_index(int(np.argmax(mm)), mm.shape)
-        return iy, ix, mm[iy, ix]
-
-    iy, ix, v1 = peak_at(band)
-    # if this is the 2nd harmonic, the fundamental at half frequency is also strong
-    hy, hx = int(round(c + (iy - c) / 2)), int(round(c + (ix - c) / 2))
-    if 1 / max_pitch <= fr[hy, hx]:
-        win_ = F[hy - 3:hy + 4, hx - 3:hx + 4]
-        if win_.max() > 0.35 * v1:
-            oy, ox = np.unravel_index(int(np.argmax(win_)), win_.shape)
-            iy, ix, v1 = hy - 3 + oy, hx - 3 + ox, win_.max()
-    ry, rx = _refine_peak(F, iy, ix)
-    f1 = np.array([(rx - c) / N, (ry - c) / N])
-    a1 = math.atan2(f1[1], f1[0])
-    # second axis: roughly perpendicular
+    M = np.where(band, F, 0.0)
+    iy, ix = np.unravel_index(int(np.argmax(M)), M.shape)
+    a1 = math.atan2(fy[iy, ix], fx[iy, ix])
     ang = np.arctan2(fy, fx)
-    dang = np.abs(((ang - a1) + math.pi / 2) % math.pi - math.pi / 2)   # angle between line directions
-    perp = band & (dang > math.radians(60))
-    r1 = np.hypot(*f1)
-    perp &= np.abs(fr - r1) < 0.25 * r1
-    iy2, ix2, v2 = peak_at(perp)
-    if v2 <= 0:
-        return GridResult(False, "Grid not found")
-    ry2, rx2 = _refine_peak(F, iy2, ix2)
-    f2 = np.array([(rx2 - c) / N, (ry2 - c) / N])
-    strength = min(v1, v2) / bg
+    dang = np.abs(((ang - a1) + math.pi / 2) % math.pi - math.pi / 2)
+    M2 = np.where(band & (dang > math.radians(60)), F, 0.0)
+    iy2, ix2 = np.unravel_index(int(np.argmax(M2)), M2.shape)
+    a2 = math.atan2(fy[iy2, ix2], fx[iy2, ix2])
+    strength = min(M[iy, ix], M2[iy2, ix2]) / max(bg, 1e-12)
+    return a1, a2, strength
+
+
+def _project(g, X, Y, theta, with_noise=False):
+    """Mean grey value along lines perpendicular to direction theta, 1 px bins.
+    Returns (profile, u of bin 0[, noise]); bins with few pixels (image corners) are cut off.
+    noise: std of the profile, from the difference of two profiles over alternate pixels."""
+    u = X * math.cos(theta) + Y * math.sin(theta)
+    umin = float(u.min())
+    k = np.rint(u - umin).astype(np.int64)
+    cnt = np.bincount(k)
+    s = np.bincount(k, weights=g)
+    good = np.flatnonzero(cnt >= 0.3 * cnt.max())
+    lo, hi = good[0], good[-1] + 1
+    prof = s[lo:hi] / np.maximum(cnt[lo:hi], 1)
+    if not with_noise:
+        return prof, umin + lo
+    half = np.random.default_rng(1).random(len(g)) < 0.5      # random halves: no aliasing with the grid
+    c1 = np.bincount(k[half], minlength=len(cnt))[lo:hi]
+    s1 = np.bincount(k[half], weights=g[half], minlength=len(cnt))[lo:hi]
+    c2, s2 = cnt[lo:hi] - c1, s[lo:hi] - s1
+    d = s1 / np.maximum(c1, 1) - s2 / np.maximum(c2, 1)
+    noise = 0.5 * 1.4826 * float(np.median(np.abs(d - np.median(d))))
+    return prof, umin + lo, noise
+
+
+def _sharpness(prof):
+    hp = prof - cv2.GaussianBlur(prof.reshape(1, -1), (0, 0), 12).ravel()
+    return float(np.mean(hp ** 2))
+
+
+def _refine_direction(g, X, Y, theta):
+    """Lines smear out in the projection unless it is exactly along them: maximise contrast."""
+    best = theta
+    for span, step in ((math.radians(2.0), math.radians(0.25)),
+                       (math.radians(0.25), math.radians(0.025))):
+        cands = best + np.arange(-span, span + step / 2, step)
+        best = max(cands, key=lambda t: _sharpness(_project(g, X, Y, t)[0]))
+    return float(best)
+
+
+def _find_dips(p, noise):
+    """Printed lines in a profile: (centre positions, depths), sub-pixel."""
+    p = cv2.GaussianBlur(p.reshape(1, -1), (0, 0), 0.8).ravel()
+    n = len(p)
+    i = np.flatnonzero((p[1:-1] < p[:-2]) & (p[1:-1] <= p[2:])) + 1
+    prom = np.empty(len(i))
+    for j, k in enumerate(i):
+        v = p[k]
+        lower = np.flatnonzero(p[:k] < v)
+        left = p[(lower[-1] + 1 if len(lower) else 0):k].max(initial=v)
+        lower = np.flatnonzero(p[k + 1:] < v)
+        right = p[k + 1:(k + 1 + lower[0] if len(lower) else n)].max(initial=v)
+        prom[j] = min(left, right) - v
+    # faint 1 mm lines must not be lost next to the bold ones: a low threshold relative to the
+    # strongest lines, and well above the noise (the projection averages hundreds of pixels)
+    thr = max(6 * noise + 0.05, 0.02 * np.percentile(prom, 99) if len(prom) else 0.0)
+    keep = prom > thr
+    i, prom = i[keep], prom[keep]
+    centres = np.empty(len(i))
+    for j, k in enumerate(i):
+        level = p[k] + 0.5 * prom[j]
+        lo, hi = k, k
+        while lo > 0 and p[lo - 1] < level:
+            lo -= 1
+        while hi < n - 1 and p[hi + 1] < level:
+            hi += 1
+        wgt = level - p[lo:hi + 1]
+        centres[j] = float(np.sum(wgt * np.arange(lo, hi + 1)) / np.sum(wgt))
+    return centres, prom
+
+
+def _fit_lattice(x, P):
+    """Fit x = c + P*n to the dip positions. Returns (P, c, n, inlier mask, rms) or None."""
+    c = x[0]
+    inl = np.ones(len(x), bool)
+    for _ in range(4):
+        n = np.rint((x - c) / P)
+        if len(np.unique(n[inl])) < 2:
+            return None
+        A = np.column_stack([n, np.ones_like(n)])
+        (P, c), *_ = np.linalg.lstsq(A[inl], x[inl], rcond=None)
+        if not (np.isfinite(P) and P > 0):
+            return None
+        inl = np.abs(x - (c + P * n)) <= 0.2 * P
+        if inl.sum() < 2:
+            return None
+    n = np.rint((x - c) / P)
+    res = x - (c + P * n)
+    inl = np.abs(res) <= 0.2 * P
+    rms = float(np.sqrt(np.mean(res[inl] ** 2))) if inl.any() else float("inf")
+    return float(P), float(c), n.astype(int), inl, rms
+
+
+def _major_period(n, depth):
+    """2 if every 2nd line is clearly bolder (the lines found are 5 mm lines with a bold one every
+    10 mm), else 5 / 10 if every 5th / 10th line is (1 mm lines confirmed), else 0.
+    The shortest period is tested first: a period-2 pattern also shows up as a period-10 one."""
+    for m in (2, 5, 10):
+        for ph in range(m):
+            sel = (n % m) == ph
+            if sel.sum() < 2 or (~sel).sum() < 2:
+                continue
+            if np.median(depth[sel]) > 1.4 * np.median(depth[~sel]):
+                return m
+    return 0
+
+
+def _measure_axis(g, X, Y, theta, min_pitch, max_pitch):
+    # the direction search only needs a subset of the pixels
+    sub = np.random.default_rng(0).choice(len(g), min(len(g), 400_000), replace=False)
+    theta = _refine_direction(g[sub], X[sub], Y[sub], theta)
+    prof, u_start, noise = _project(g, X, Y, theta, with_noise=True)
+    x, depth = _find_dips(prof, noise)
+    if len(x) < 6:
+        return None, "Grid lines not found"
+    P0 = float(np.median(np.diff(x)))
+    # the coarsest lattice on which nearly every line found sits is the 1 mm lattice
+    # (candidates around the typical spacing, in case lines were missed or a few spurious ones found)
+    cands = sorted({round(P0 * m / k, 6) for m in range(1, 6) for k in range(1, 6)}, reverse=True)
+    fit = None
+    for Pc in cands:
+        if not (min_pitch <= Pc <= max_pitch):
+            continue
+        f = _fit_lattice(x, Pc)
+        if f is not None and f[3].mean() >= 0.9:
+            fit = f
+            break
+    if fit is None:
+        return None, "Grid lines are not regular (paper not flat or not in focus?)"
+    P, c, n, inl, rms = fit
+    if not (min_pitch <= P <= max_pitch):
+        return None, f"Line spacing {P:.1f} px is out of range"
+    n, depth = n[inl], depth[inl]
+    # one line per lattice position (keep the deepest)
+    order = np.lexsort((-depth, n))
+    first = np.r_[True, np.diff(n[order]) != 0]
+    n, depth = n[order][first], depth[order][first]
+    if len(n) < 6:
+        return None, "Too few grid lines found"
+    u0 = u_start + c
+    u_lo = u_start
+    u_hi = u_start + len(prof) - 1
+    normal = np.array([math.cos(theta), math.sin(theta)])
+    return GridAxis(pitch=P, angle=math.degrees(theta), normal=normal, u0=u0,
+                    n_lo=int(math.ceil((u_lo - u0) / P)), n_hi=int(math.floor((u_hi - u0) / P)),
+                    n_lines=len(n), rms=rms, major=_major_period(n, depth)), ""
+
+
+def measure_grid(gray: np.ndarray, min_pitch=3.0, max_pitch=150.0) -> GridResult:
+    """Find the 1 mm pitch (px) of millimetre paper along both grid axes."""
+    g = gray.astype(np.float64)
+    h, w = g.shape
+    if h < 64 or w < 64:
+        return GridResult(False, "Area too small")
+    hp = g - cv2.GaussianBlur(g, (0, 0), 60)            # remove uneven illumination
+    a1, a2, strength = _grid_directions(hp, min_pitch, max_pitch)
     if strength < 8:
         return GridResult(False, f"Grid not found (signal too weak, {strength:.1f})")
-    p1 = 1 / np.hypot(*f1)
-    p2 = 1 / np.hypot(*f2)
-    return GridResult(True, "", p1, p2, math.degrees(a1),
-                      math.degrees(math.atan2(f2[1], f2[0])), strength)
+    Y, X = np.mgrid[0:h, 0:w].astype(np.float64)
+    X, Y, gv = X.ravel(), Y.ravel(), g.ravel()
+    axes = []
+    for a in (a1, a2):
+        ax, err = _measure_axis(gv, X, Y, a, min_pitch, max_pitch)
+        if ax is None:
+            return GridResult(False, err)
+        axes.append(ax)
+    if abs(axes[0].pitch / axes[1].pitch - 1) > 0.03:
+        return GridResult(False, f"The two grid axes disagree ({axes[0].pitch:.2f} / {axes[1].pitch:.2f} px "
+                                 "per line): not all lines could be found", axes)
+    if any(ax.major == 2 for ax in axes):
+        return GridResult(False, "Only the 5 mm / 10 mm lines are visible, not the 1 mm lines "
+                                 "(increase magnification or focus, or calibrate with two points)", axes)
+    return GridResult(True, "", axes)
