@@ -7,6 +7,6 @@ if (-not (Test-Path $py)) {
     if ($LASTEXITCODE -ne 0) { throw "Python 3.12 is required (winget install Python.Python.3.12)" }
     & $py -m pip install --upgrade pip
 }
-& $py -m pip install -r (Join-Path $PSScriptRoot "requirements.txt")
+& $py -m pip install -r (Join-Path $PSScriptRoot "requirements-dev.txt")
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 Write-Host "Development environment ready: $venv"

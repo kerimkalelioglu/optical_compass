@@ -23,7 +23,7 @@ Public repo: https://github.com/kerimkalelioglu/optical_compass (no support/warr
 ## Release process
 
 1. Bump `APP_VERSION` in `app/main.py` (semver; bug fixes and small features → patch).
-2. `build.ps1`, then smoke-test the packaged exe
+2. `run_tests.bat` must pass; `build.ps1`, then smoke-test the packaged exe
    (`%LOCALAPPDATA%\OpticalCompassDev\build\dist\OpticalCompass\OpticalCompass.exe` starts and keeps running).
 3. Commit, `git push`, then `gh release create vX.Y.Z release\OpticalCompass-Setup-X.Y.Z.exe` with short
    English notes: what changed for the user, "installs over earlier versions, settings and calibration
@@ -93,17 +93,20 @@ Released: 1.0.0 (first public), 1.0.1 (frame queue, camera hand-over, calibratio
   an unreadable file is kept as `settings.json.damaged`, and `save_settings` writes a temp file and swaps
   it in, so a crash while saving cannot corrupt it.
 
-## Verifying changes
+## Tests
 
-There is no test suite in the repo. Changes so far were verified with throw-away scripts:
-- **Without a camera**: `QT_QPA_PLATFORM=offscreen` (+ `QT_QPA_FONTDIR=C:/Windows/Fonts` for readable
-  screenshots), point `APPDATA` at a temp folder so the real settings are untouched, and replace
-  `camera.CameraThread._open` with a fake capture object (or `MainWindow.start_camera` with a no-op and
-  set `gray` / `frame_shape` directly). `widget.grab().save(...)` gives screenshots.
-- **Calibration**: synthetic mm paper (thin / 5 mm / 10 mm lines, rotation, blur, noise, illumination
-  gradient) over 4–80 px/mm; at ≥ 10 px/mm no wrong scale was produced.
-- **Real hardware check**: camera 1 at 1920×1080 with the lit area cropped to ~968×643 px calibrates to
-  ~25.8 px/mm (field ~38 × 25 mm); the old FFT method gave 25.73 on the same setup.
+`run_tests.bat` (or `python -m pytest tests -p no:cacheprovider` in the dev venv) runs 41 tests in ~45 s,
+no camera needed. Run it before every release. pytest is in `requirements-dev.txt` (installed by
+`setup_dev.ps1`), not in the build requirements.
+- `tests/conftest.py`: headless Qt (`QT_QPA_PLATFORM=offscreen`), private `APPDATA` temp folder so the
+  real settings are never touched.
+- `tests/synthetic.py`: images with known geometry – exact sub-pixel edges, parallel band, tilted edge,
+  disk, a stepped part, a comb, millimetre paper.
+- `test_vision.py` (sub-pixel accuracy, auto measure), `test_calibration.py` (right scale or refusal,
+  never a confident wrong scale), `test_settings.py` (damaged files), `test_app.py` (real window with a
+  fake camera: frame dropping, hung-camera hand-over, quick clicks, click-to-select, calibration dialog).
+- Real hardware reference: camera 1 at 1920×1080, lit area ~968×643 px, calibrates to ~25.8 px/mm
+  (field ~38 × 25 mm).
 
 ## Next steps
 

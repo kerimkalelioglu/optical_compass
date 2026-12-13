@@ -45,6 +45,14 @@ run_dev.bat
 The first run creates a virtual environment in `%LOCALAPPDATA%\OpticalCompassDev\venv` and installs
 the packages from `requirements.txt`.
 
+### Running the tests
+
+```bat
+run_tests.bat
+```
+
+The tests need no camera: they use synthetic images with known geometry and a simulated camera.
+
 ### Building the installer
 
 Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) in addition.
