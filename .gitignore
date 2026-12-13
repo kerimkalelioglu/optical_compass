@@ -20,3 +20,6 @@ desktop.ini
 
 # Local Claude Code settings
 .claude/settings.local.json
+
+# Raw screenshots (cropped copies for the README live in docs/images)
+screenshots/

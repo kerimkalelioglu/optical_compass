@@ -6,7 +6,15 @@ against a back light with an ordinary USB camera.
 The part's shadow is captured by the camera, edges are located to a fraction of a pixel, and
 lengths, angles, distances and radii are measured in millimetres – live, while the part is in view.
 
-> **TODO:** screenshot of the program and a photo of the setup
+One press of **A** (Auto measure) on a real cutter, shown one measurement type at a time:
+
+| Edges | Angles |
+|---|---|
+| [![Edge lengths](docs/images/edges.jpg)](docs/images/edges.jpg) | [![Angles](docs/images/angles.jpg)](docs/images/angles.jpg) |
+| **Radii** | **Distances** |
+| [![Radii](docs/images/radii.jpg)](docs/images/radii.jpg) | [![Distances between parallel edges](docs/images/distances.jpg)](docs/images/distances.jpg) |
+
+> **TODO:** photo of the setup
 
 ## Features
 

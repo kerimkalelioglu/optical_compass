@@ -120,7 +120,7 @@ no camera needed. Run it before every release. pytest is in `requirements-dev.tx
 
 ## Next steps
 
-- README TODOs: screenshot, photos of the setup, bill of materials, accuracy measured against a known
+- README TODOs: photos of the setup, bill of materials, accuracy measured against a known
   gauge; STEP files / drawings into `hardware/`.
 
 ## Known limitations
