@@ -413,6 +413,7 @@ class MainWindow(QMainWindow):
             self.load_profile(key)
         self.averager.add(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32))
         self.gray = self.averager.mean()
+        M.new_frame()
         if self.auto_crop_pending and len(self.averager.buf) >= min(4, self.averager.n):
             self.auto_crop_pending = False
             self.auto_crop(quiet=True)

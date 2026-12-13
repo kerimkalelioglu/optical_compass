@@ -20,6 +20,24 @@ COL_TEXT = QColor(255, 255, 255)
 COL_TEXT_BG = QColor(0, 0, 0, 170)
 
 
+# Edge fits of the current image, shared between measurements: Auto measure creates edge, angle and
+# distance measurements on the same edges, which would otherwise be fitted several times per frame.
+_line_cache: dict = {}
+
+
+def new_frame():
+    """Call whenever the image the measurements are fitted to changes."""
+    _line_cache.clear()
+
+
+def fit_line(gray, a, b, halfw, clip):
+    key = (tuple(map(float, a)), tuple(map(float, b)), halfw, None if clip is None else tuple(clip))
+    lf = _line_cache.get(key)
+    if lf is None:
+        lf = _line_cache[key] = V.fit_edge_line(gray, a, b, halfw, clip)
+    return lf
+
+
 def fmt_mm(px, ppm):
     return f"{px / ppm:.3f} mm"
 
@@ -188,7 +206,7 @@ class EdgeLineM(Measurement):
         self.ends = None if ends is None else [np.asarray(e, float) for e in ends]
 
     def update(self, gray, clip):
-        self.lf = V.fit_edge_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
+        self.lf = fit_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
         self.ok, self.error = self.lf.ok, self.lf.error
 
     def angle(self):
@@ -236,8 +254,8 @@ class EdgeAngleM(Measurement):
     n_clicks = 4
 
     def update(self, gray, clip):
-        self.l1 = V.fit_edge_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
-        self.l2 = V.fit_edge_line(gray, self.pts[2], self.pts[3], self.halfw, clip)
+        self.l1 = fit_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
+        self.l2 = fit_line(gray, self.pts[2], self.pts[3], self.halfw, clip)
         for lf in (self.l1, self.l2):
             if not lf.ok:
                 self.ok, self.error = False, lf.error
@@ -295,8 +313,8 @@ class EdgeDistanceM(Measurement):
     n_clicks = 4
 
     def update(self, gray, clip):
-        self.l1 = V.fit_edge_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
-        self.l2 = V.fit_edge_line(gray, self.pts[2], self.pts[3], self.halfw, clip)
+        self.l1 = fit_line(gray, self.pts[0], self.pts[1], self.halfw, clip)
+        self.l2 = fit_line(gray, self.pts[2], self.pts[3], self.halfw, clip)
         for lf in (self.l1, self.l2):
             if not lf.ok:
                 self.ok, self.error = False, lf.error

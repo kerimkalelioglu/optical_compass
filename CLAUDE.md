@@ -63,9 +63,12 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   `mouse_double(p, button, mods)` and `MainWindow.on_double` treats it as a normal click, except a
   double-click on the last Points point, which finishes the measurement.
 
+- **Per-frame cost**: edge line fits are cached per image in `measure.py` (`fit_line`, cleared by
+  `new_frame()` from `on_frame`), so edge/angle/distance measurements on the same edge share one fit.
+  `fit_edge_arc` only extracts edge points from the bounding box of the clicked arc. Auto measure pairs
+  every edge only with the nearest parallel edge on each side.
+
 ## Open issues
 
-1. `fit_edge_arc` can grow its search box to the whole crop for large radii (slow on every frame).
-2. Auto parallel-edge distances are O(n²) and all are re-fitted every frame.
-3. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;
+1. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;
    auto edge label lacks "mm"; calibration averages both axes / no lens distortion correction.

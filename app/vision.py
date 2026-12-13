@@ -247,6 +247,15 @@ class CircleFit:
     n: int = 0
 
 
+def _arc_bbox(center, r, start, span):
+    """Bounding box (x0, y0, x1, y1) of the arc from angle start over span (ccw, rad)."""
+    angs = [start, start + span]
+    angs += [k * math.pi / 2 for k in range(4) if (k * math.pi / 2 - start) % (2 * math.pi) <= span]
+    xs = [center[0] + r * math.cos(a) for a in angs]
+    ys = [center[1] + r * math.sin(a) for a in angs]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def fit_edge_arc(gray, p1, p2, p3, halfw, clip=None) -> CircleFit:
     init = circle_from_3(p1, p2, p3)
     if init is None:
@@ -254,18 +263,14 @@ def fit_edge_arc(gray, p1, p2, p3, halfw, clip=None) -> CircleFit:
     center, r = init
     pts, err = None, ""
     widths = [halfw, max(halfw * 0.5, 3.0), 2.0, 1.5]
-    xs = [p[0] for p in (p1, p2, p3)]
-    ys = [p[1] for p in (p1, p2, p3)]
     for wdt in widths:
         start, span = _arc_span(center, p1, p2, p3)
         if pts is None:
-            # candidates: the arc lies within the circle's box and near the clicked points
-            box_r = r + wdt + 2
-            bx0 = max(center[0] - box_r, min(xs) - 2 * box_r)
-            by0 = max(center[1] - box_r, min(ys) - 2 * box_r)
-            bx1 = min(center[0] + box_r, max(xs) + 2 * box_r)
-            by1 = min(center[1] + box_r, max(ys) + 2 * box_r)
-            pts, err = edge_points_in_box(gray, bx0, by0, bx1, by1, clip)
+            # candidates: only the band around the clicked arc (not the whole circle, which for a
+            # nearly straight edge would be the whole image, on every frame)
+            bx0, by0, bx1, by1 = _arc_bbox(center, r, start, span)
+            m = wdt + 4
+            pts, err = edge_points_in_box(gray, bx0 - m, by0 - m, bx1 + m, by1 + m, clip)
             if err:
                 return CircleFit(False, err)
         rel = pts - center
@@ -535,10 +540,15 @@ def auto_measure(gray, crop, ppm) -> AutoResult:
             if turn >= MIN_ANGLE_DEV:
                 res.angles.append((a1, b1, a2, b2))
 
-    # distances between (nearly) parallel edges facing each other
+    # distances between (nearly) parallel edges facing each other: every edge is paired only with
+    # the nearest such edge on each side (all pairs would grow quadratically with the edge count,
+    # and every distance is re-fitted on every frame)
     L = [(np.array(a), np.array(b)) for a, b, _, _ in res.lines]
+    nearest = {}                                   # (edge, side) -> (distance, other edge)
     for i in range(len(L)):
-        for j in range(i + 1, len(L)):
+        for j in range(len(L)):
+            if i == j:
+                continue
             a1, b1 = L[i]
             a2, b2 = L[j]
             d1 = (b1 - a1) / np.linalg.norm(b1 - a1)
@@ -546,15 +556,20 @@ def auto_measure(gray, crop, ppm) -> AutoResult:
             if math.degrees(math.acos(min(1.0, abs(float(d1 @ d2))))) > PARALLEL_DEG:
                 continue
             nrm = np.array([-d1[1], d1[0]])
-            dist = abs(float((0.5 * (a2 + b2) - a1) @ nrm))
-            if dist < max(5.0, 0.2 * ppm):
+            off = float((0.5 * (a2 + b2) - a1) @ nrm)
+            if abs(off) < max(5.0, 0.2 * ppm):
                 continue
             t1 = sorted([0.0, float((b1 - a1) @ d1)])
             t2 = sorted([float((a2 - a1) @ d1), float((b2 - a1) @ d1)])
             overlap = min(t1[1], t2[1]) - max(t1[0], t2[0])
             if overlap < 0.3 * min(t1[1] - t1[0], t2[1] - t2[0]):
                 continue
-            res.distances.append((tuple(a1), tuple(b1), tuple(a2), tuple(b2)))
+            key = (i, off > 0)
+            if key not in nearest or abs(off) < nearest[key][0]:
+                nearest[key] = (abs(off), j)
+    for i, j in sorted({(min(i, j), max(i, j)) for (i, _), (_, j) in nearest.items()}):
+        (a1, b1), (a2, b2) = L[i], L[j]
+        res.distances.append((tuple(a1), tuple(b1), tuple(a2), tuple(b2)))
     return res
 
 
