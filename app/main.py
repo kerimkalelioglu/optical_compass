@@ -1,6 +1,7 @@
 """Optical Compass - digital profile projector for checking ground carbide cutters."""
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import math
@@ -57,33 +58,93 @@ TOOL_HELP = {
 }
 
 
+def new_profile():
+    return {"px_per_mm": DEFAULT_PPM, "calibrated": False, "cal_info": "", "crop": None}
+
+
+def _clean_profile(p):
+    """A calibration profile with every field present and sane (a damaged one is reset field by field)."""
+    out = new_profile()
+    if not isinstance(p, dict):
+        return out
+    try:
+        ppm = float(p.get("px_per_mm"))
+        if math.isfinite(ppm) and ppm > 0:
+            out["px_per_mm"] = ppm
+            out["calibrated"] = bool(p.get("calibrated", False))
+            out["cal_info"] = str(p.get("cal_info", ""))
+    except (TypeError, ValueError):
+        pass
+    c = p.get("crop")
+    if (isinstance(c, (list, tuple)) and len(c) == 4
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in c) and c[2] > 0 and c[3] > 0):
+        out["crop"] = [int(v) for v in c]
+    return out
+
+
+def _clean_settings(s):
+    """Every setting present and of the right type; anything unusable falls back to its default."""
+    out = copy.deepcopy(DEFAULTS)
+    def as_int(v, lo, hi):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi and v == int(v)
+    if as_int(s.get("camera"), 0, 9):
+        out["camera"] = int(s["camera"])
+    r = s.get("resolution")
+    if isinstance(r, (list, tuple)) and len(r) == 2 and all(as_int(v, 1, 20000) for v in r):
+        out["resolution"] = [int(r[0]), int(r[1])]
+    if as_int(s.get("averaging"), 1, 64):
+        out["averaging"] = int(s["averaging"])
+    for k in ("crosshair", "snap"):
+        if isinstance(s.get(k), bool):
+            out[k] = s[k]
+    h = s.get("hidden_kinds")
+    if isinstance(h, list):
+        out["hidden_kinds"] = [k for k in h if isinstance(k, str)]
+    profs = s.get("profiles")
+    if isinstance(profs, dict):
+        out["profiles"] = {str(k): _clean_profile(v) for k, v in profs.items()}
+    return out
+
+
 def load_settings():
-    s = dict(DEFAULTS)
+    s = {}
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            s.update(json.load(f))
+            s = json.load(f)
+        if not isinstance(s, dict):
+            raise ValueError("not a settings object")
+    except FileNotFoundError:
+        s = {}
     except (OSError, ValueError):
-        pass
+        # unreadable: keep the damaged file for reference instead of silently overwriting it
+        try:
+            os.replace(SETTINGS_FILE, SETTINGS_FILE + ".damaged")
+        except OSError:
+            pass
+        s = {}
     # settings of version 1.0 (single camera, 1280x800) -> profile
     if "px_per_mm" in s:
-        s.setdefault("profiles", {})
-        s["profiles"].setdefault(f"cam{s.get('camera', 0)}_1280x800", {
+        profs = s.get("profiles") if isinstance(s.get("profiles"), dict) else {}
+        profs.setdefault(f"cam{s.get('camera', 0)}_1280x800", {
             "px_per_mm": s.get("px_per_mm", DEFAULT_PPM),
             "calibrated": s.get("calibrated", False),
             "cal_info": s.get("cal_info", ""),
             "crop": s.get("crop"),
         })
+        s["profiles"] = profs
         s["averaging"] = DEFAULTS["averaging"]      # 1080p delivers ~6 fps: keep the lag short
-    for k in ("px_per_mm", "calibrated", "cal_info", "crop", "fast_preview"):
-        s.pop(k, None)
-    return s
+    return _clean_settings(s)
 
 
 def save_settings(s):
+    # write a temporary file and swap it in: a crash or power cut while saving never leaves
+    # a half-written settings file behind
     try:
         os.makedirs(SETTINGS_DIR, exist_ok=True)
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(s, f, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
     except OSError:
         pass
 
@@ -124,7 +185,7 @@ class MainWindow(QMainWindow):
         self.settings = load_settings()
         self.ppm = DEFAULT_PPM
         self.profile_key = None
-        self.profile = {"px_per_mm": DEFAULT_PPM, "calibrated": False, "cal_info": "", "crop": None}
+        self.profile = new_profile()
         self.averager = FrameAverager(int(self.settings["averaging"]))
         self.gray = None
         self.frame_shape = None
@@ -340,10 +401,9 @@ class MainWindow(QMainWindow):
     def load_profile(self, key):
         """Called when the camera / resolution delivering frames changes."""
         self.profile_key = key
-        prof = self.settings.setdefault("profiles", {}).get(key)
+        prof = self.settings["profiles"].get(key)
         if prof is None:
-            prof = {"px_per_mm": DEFAULT_PPM, "calibrated": False, "cal_info": "", "crop": None}
-            self.settings["profiles"][key] = prof
+            prof = self.settings["profiles"][key] = new_profile()
             save_settings(self.settings)
         self.profile = prof
         self.ppm = float(prof["px_per_mm"])

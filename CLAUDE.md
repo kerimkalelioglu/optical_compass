@@ -74,7 +74,11 @@ Open source: software GPL-3.0 (`LICENSE`), hardware designs in `hardware/` CERN-
   (`ImageView.clicked` = left click without drag in Pan mode). Hidden types (`settings["hidden_kinds"]`)
   are neither drawn nor listed.
 
-## Open issues
+- **Settings robustness**: `load_settings` validates every field (`_clean_settings` / `_clean_profile`),
+  an unreadable file is kept as `settings.json.damaged`, and `save_settings` writes a temp file and swaps
+  it in, so a crash while saving cannot corrupt it.
 
-1. Minor: `load_settings` shallow copy mutates `DEFAULTS["profiles"]`; `KeyError` on a corrupt profile;
-   auto edge label lacks "mm"; calibration averages both axes / no lens distortion correction.
+## Known limitations
+
+- Calibration uses one scale for both axes (mean of the two grid axes; the dialog warns above 1 %
+  difference) and does not correct lens distortion.
